@@ -1,0 +1,30 @@
+name: Build SoloPractice
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        rid: [win-x64, win-arm64, osx-x64, osx-arm64, linux-x64, linux-arm64]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+      - name: Publish
+        run: dotnet publish SoloPractice.csproj -c Release -r ${{ matrix.rid }} --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -p:SkipMultiPlatformPublish=true -o publish/${{ matrix.rid }}
+      - name: Package
+        run: |
+          cd publish/${{ matrix.rid }}
+          zip -r ../../SoloPractice-${{ matrix.rid }}.zip .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SoloPractice-${{ matrix.rid }}
+          path: SoloPractice-${{ matrix.rid }}.zip

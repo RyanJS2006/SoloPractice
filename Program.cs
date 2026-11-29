@@ -1084,6 +1084,11 @@ internal static class Program
                 year,
                 result.WorkbookPath);
 
+            // The user closes the workbook before syncing so regeneration can
+            // safely replace it. Reopen the freshly generated workbook so the
+            // cleared review rows and database-backed structure are immediately visible.
+            AccountingWorkbookService.OpenWorkbook(result.WorkbookPath);
+
             WaitForEscapeWithResize(
                 () => DrawAccountingSyncResultPage(
                     year,
@@ -1195,12 +1200,12 @@ internal static class Program
         Console.ForegroundColor = ConsoleColor.Gray;
         Console.WriteLine();
         Console.WriteLine(
-            "Edit the workbook in Excel and save it.");
+            "Edit the workbook in Excel, save it, then close it before syncing.");
         Console.WriteLine();
         Console.Write("Press ");
         WriteKeyBadge("[Enter]");
         Console.ForegroundColor = ConsoleColor.Gray;
-        Console.Write(" to sync saved spreadsheet changes back into SoloPractice.  Press ");
+        Console.Write(" to sync saved changes and reopen the refreshed workbook.  Press ");
         WriteKeyBadge("[Esc]");
         Console.ForegroundColor = ConsoleColor.Gray;
         Console.WriteLine(
