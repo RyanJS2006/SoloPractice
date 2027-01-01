@@ -19,7 +19,8 @@ internal sealed record AccountingWorkbookSyncResult(
     int RowsInserted,
     int RowsUpdated,
     int CategoriesAdded,
-    int UnresolvedRows);
+    int UnresolvedRows,
+    int RowsSuppressed = 0);
 
 internal sealed class AccountingWorkbookValidationException : Exception
 {
@@ -135,12 +136,74 @@ internal static class AccountingWorkbookService
         int insertedRows = 0;
         int updatedRows = 0;
         int categoriesAdded = 0;
+        int suppressedRows = 0;
+        var seenIds = new HashSet<long>();
 
         try
         {
             foreach (WorkbookRow row in rows)
             {
                 long accountId = ReadAccountId(connection, transaction, row.AccountLast4);
+                if (row.EntryId.HasValue && !seenIds.Add(row.EntryId.Value))
+                    throw new AccountingWorkbookValidationException(row.SheetName, row.RowNumber, "Accounting Entry ID appears more than once.");
+
+                if (row.IsOpeningBalance || row.IsCleared)
+                {
+                    // Opening balances are editable in the Balance column, not an activity amount.
+                    // A cleared activity row keeps its hidden ID and is explicitly suppressed;
+                    // retain the source links so subsequent generation cannot resurrect it.
+                    if (!row.EntryId.HasValue)
+                        throw new AccountingWorkbookValidationException(row.SheetName, row.RowNumber, "This row is missing its Accounting Entry ID.");
+                    using SqliteCommand existingRow = connection.CreateCommand();
+                    existingRow.Transaction = transaction;
+                    existingRow.CommandText = """
+                        SELECT AmountId, IsSuppressed
+                        FROM AccountingEntries
+                        WHERE Id = $id AND AccountId = $account
+                          AND EntryDateId IN (SELECT Id FROM AccountingDateValues WHERE UnixSeconds >= $start AND UnixSeconds < $end)
+                          AND IsOpeningBalance = $opening;
+                        """;
+                    existingRow.Parameters.AddWithValue("$id", row.EntryId.Value);
+                    existingRow.Parameters.AddWithValue("$account", accountId);
+                    existingRow.Parameters.AddWithValue("$opening", row.IsOpeningBalance ? 1 : 0);
+                    AccountingLedgerService.AddYearParameters(existingRow, year);
+                    long openingAmountId = row.IsOpeningBalance
+                        ? AccountingLookup.GetOrCreateMoney(connection, transaction, row.AmountCents) : 0;
+                    using (SqliteDataReader reader = existingRow.ExecuteReader())
+                    {
+                        if (!reader.Read() || (row.IsOpeningBalance && reader.GetInt64(1) != 0))
+                            throw new AccountingWorkbookValidationException(row.SheetName, row.RowNumber, "Entry ID does not belong to this account, year, or row type.");
+                        if ((row.IsOpeningBalance && reader.GetInt64(0) == openingAmountId) ||
+                            (row.IsCleared && reader.GetInt64(1) != 0))
+                            continue;
+                    }
+
+                    using SqliteCommand special = connection.CreateCommand();
+                    special.Transaction = transaction;
+                    special.CommandText = """
+                        UPDATE AccountingEntries
+                        SET AmountId = CASE WHEN $opening = 1 THEN $amount ELSE AmountId END,
+                            IsSuppressed = CASE WHEN $cleared = 1 THEN 1 ELSE IsSuppressed END,
+                            ModifiedTimestampId = $timestamp
+                        WHERE Id = $id AND AccountId = $account
+                          AND EntryDateId IN (SELECT Id FROM AccountingDateValues WHERE UnixSeconds >= $start AND UnixSeconds < $end)
+                          AND IsOpeningBalance = $opening
+                          AND ($opening = 0 OR IsSuppressed = 0);
+                        """;
+                    special.Parameters.AddWithValue("$id", row.EntryId.Value);
+                    special.Parameters.AddWithValue("$account", accountId);
+                    special.Parameters.AddWithValue("$opening", row.IsOpeningBalance ? 1 : 0);
+                    special.Parameters.AddWithValue("$cleared", row.IsCleared ? 1 : 0);
+                    special.Parameters.AddWithValue("$amount", openingAmountId);
+                    special.Parameters.AddWithValue("$timestamp", AccountingLookup.GetOrCreateTimestamp(
+                        connection, transaction, DateTimeOffset.UtcNow.ToUnixTimeSeconds()));
+                    AccountingLedgerService.AddYearParameters(special, year);
+                    if (special.ExecuteNonQuery() != 1)
+                        throw new AccountingWorkbookValidationException(row.SheetName, row.RowNumber, "Entry ID does not belong to this account, year, or row type.");
+                    if (row.IsCleared) suppressedRows++;
+                    else updatedRows++;
+                    continue;
+                }
                 long dateId = AccountingLookup.GetOrCreateDate(connection, transaction, row.Date);
                 long moneyId = AccountingLookup.GetOrCreateMoney(connection, transaction, row.AmountCents);
                 long descriptionId = AccountingLookup.GetOrCreateText(connection, transaction, "DESCRIPTION", row.Description);
@@ -291,7 +354,8 @@ internal static class AccountingWorkbookService
             insertedRows,
             updatedRows,
             categoriesAdded,
-            unresolved);
+            unresolved,
+            suppressedRows);
     }
 
     public static bool IsDatabaseBackedWorkbook(int year, string workbookPath)
@@ -1261,9 +1325,6 @@ internal static class AccountingWorkbookService
                     // The old database-backed workbook had a standalone totals row.
                     // It is intentionally removed in the new compact layout.
                     if (description.Equals(
-                            "Balance forward",
-                            StringComparison.OrdinalIgnoreCase) ||
-                        description.Equals(
                             "Totals:",
                             StringComparison.OrdinalIgnoreCase) ||
                         ws.Cell(rowNumber, 1).GetString().Trim().Equals(
@@ -1281,6 +1342,21 @@ internal static class AccountingWorkbookService
                     string checkNumber = ws.Cell(rowNumber, 3).GetString().Trim();
                     string category = ws.Cell(rowNumber, categoryColumn).GetString().Trim();
                     string explanation = ws.Cell(rowNumber, explanationColumn).GetString().Trim();
+
+                    if (description.Equals("Balance forward", StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (rowNumber != FirstDataRow ||
+                            ParseDate(ws.Cell(rowNumber, 1), sheetName, rowNumber) != new DateOnly(year, 1, 1))
+                            throw new AccountingWorkbookValidationException(sheetName, rowNumber, "Balance forward must be the first row dated January 1.");
+                        IXLCell balance = ws.Cell(rowNumber, compactLayout ? 5 : 6);
+                        if (balance.IsEmpty())
+                            throw new AccountingWorkbookValidationException(sheetName, rowNumber, "Enter the opening balance in the Balance column (zero is allowed).");
+                        result.Add(new WorkbookRow(sheetName, rowNumber, account.Last4, entryId,
+                            new DateOnly(year, 1, 1), description, string.Empty,
+                            DecimalToCents(ParseOptionalMoney(balance, sheetName, rowNumber, "Balance"), sheetName, rowNumber),
+                            string.Empty, string.Empty, IsOpeningBalance: true));
+                        continue;
+                    }
 
                     decimal signedAmount;
 
@@ -1337,13 +1413,28 @@ internal static class AccountingWorkbookService
                     if (!meaningful)
                         continue;
 
+                    // Excel's Clear Contents can leave date, calculated balance and hidden IDs.
+                    // Only a wholly cleared editable activity row with a known ID denotes removal;
+                    // partially edited rows still receive normal validation.
+                    if (entryId.HasValue && signedAmount == 0 &&
+                        ws.Cell(rowNumber, 4).IsEmpty() &&
+                        (compactLayout || ws.Cell(rowNumber, 5).IsEmpty()) &&
+                        string.IsNullOrWhiteSpace(description) && string.IsNullOrWhiteSpace(checkNumber) &&
+                        string.IsNullOrWhiteSpace(category) && string.IsNullOrWhiteSpace(explanation))
+                    {
+                        result.Add(new WorkbookRow(sheetName, rowNumber, account.Last4, entryId,
+                            new DateOnly(year, 1, 1), string.Empty, string.Empty, 0,
+                            string.Empty, string.Empty, IsCleared: true));
+                        continue;
+                    }
+
                     if (signedAmount == 0)
                     {
                         throw new AccountingWorkbookValidationException(
                             sheetName,
                             rowNumber,
                             compactLayout
-                                ? "Amount is required and cannot be zero."
+                                ? "Amount is required and cannot be zero. To remove a row, clear Description, Chk #, Amount, Category and Explanation together."
                                 : "One debit/credit amount is required.");
                     }
 
@@ -1527,7 +1618,7 @@ internal static class AccountingWorkbookService
                    CAST(strftime('%Y', d.UnixSeconds, 'unixepoch') AS INTEGER)
             FROM AccountingEntries e
             JOIN AccountingDateValues d ON d.Id = e.EntryDateId
-            WHERE e.Id = $id AND e.IsSuppressed = 0;
+            WHERE e.Id = $id AND e.IsSuppressed = 0 AND e.IsOpeningBalance = 0;
             """;
         command.Parameters.AddWithValue("$id", id);
         using SqliteDataReader reader = command.ExecuteReader();
@@ -1605,11 +1696,12 @@ internal static class AccountingWorkbookService
                     File.Replace(
                         tempPath,
                         path,
-                        destinationBackupFileName: null,
+                        destinationBackupFileName: path + ".previous.xlsx",
                         ignoreMetadataErrors: true);
                 }
                 catch (PlatformNotSupportedException)
                 {
+                    File.Copy(path, path + ".previous.xlsx", overwrite: true);
                     File.Move(tempPath, path, overwrite: true);
                 }
             }
@@ -1641,7 +1733,9 @@ internal static class AccountingWorkbookService
         string CheckNumber,
         long AmountCents,
         string Category,
-        string Explanation);
+        string Explanation,
+        bool IsOpeningBalance = false,
+        bool IsCleared = false);
 
     private sealed record LegacyWorkbookRow(
         string SheetName,

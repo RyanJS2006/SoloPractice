@@ -187,7 +187,7 @@ internal static class ChaseCsvImporter
             int reusedTransactions = 0;
             int unparsedDescriptions = 0;
 
-            var occurrenceByKey = new Dictionary<string, int>();
+            var usedTransactionIds = new HashSet<long>();
 
             int sourceRowNumber = 2;
 
@@ -224,31 +224,29 @@ internal static class ChaseCsvImporter
                 if (parsed.Description is UnparsedDescriptionData)
                     unparsedDescriptions++;
 
-                string occurrenceKey = parsed.ToString();
-                int occurrence = occurrenceByKey.GetValueOrDefault(occurrenceKey);
-                occurrenceByKey[occurrenceKey] = occurrence + 1;
-
-                List<long> matchingIds = FindExistingTransactionIds(
-                    connection,
-                    transaction,
-                    parsed);
-
-                long transactionId;
-
-                if (occurrence < matchingIds.Count)
+                // Match each source line to a different transaction. An overlapping
+                // export may enrich a previously missing running balance/check number.
+                List<long> matchingIds = FindExistingTransactionIds(connection, transaction, parsed);
+                long transactionId = matchingIds.FirstOrDefault(id => !usedTransactionIds.Contains(id));
+                if (transactionId == 0 && parsed.Deposit is not null)
                 {
-                    transactionId = matchingIds[occurrence];
+                    var candidates = FindEnrichedDepositMatches(connection, transaction, parsed)
+                        .Where(id => !usedTransactionIds.Contains(id)).ToList();
+                    if (candidates.Count == 1)
+                        transactionId = candidates[0];
+                }
+
+                if (transactionId != 0)
+                {
+                    EnrichDepositMetadata(connection, transaction, parsed, transactionId);
                     reusedTransactions++;
                 }
                 else
                 {
-                    transactionId = InsertParsedTransaction(
-                        connection,
-                        transaction,
-                        parsed);
-
+                    transactionId = InsertParsedTransaction(connection, transaction, parsed);
                     newTransactions++;
                 }
+                usedTransactionIds.Add(transactionId);
 
                 InsertImportRow(
                     connection,
@@ -354,6 +352,13 @@ internal static class ChaseCsvImporter
             "Balance");
 
         string? checkOrSlipNumber = NullIfEmpty(row[6].Trim());
+
+        if (checkOrSlipNumber is null && row[4] == "CHECK_PAID")
+        {
+            Match check = CheckPaidRegex.Match(row[2]);
+            if (check.Success && ValidateCheckPaid(row[2], postingDate, check.Groups["number"].Value))
+                checkOrSlipNumber = check.Groups["number"].Value;
+        }
 
         var deposit = new DepositData(
             DetailsCode: row[0],
@@ -816,6 +821,126 @@ internal static class ChaseCsvImporter
                 + receivedTime.Minute * 60
                 + receivedTime.Second,
             BankReference: match.Groups["bankReference"].Value);
+    }
+
+    // Chase sometimes changes the optional fields of the same posted transaction
+    // between exports. Do not use the mutable running balance or check field as
+    // the sole identity. Match a bank reference, or an identical running balance
+    // together with the available transaction-specific description.
+    private static List<long> FindEnrichedDepositMatches(
+        SqliteConnection connection, SqliteTransaction transaction, ParsedTransaction parsed)
+    {
+        using var command = connection.CreateCommand();
+        command.Transaction = transaction;
+        string identity;
+        switch (parsed.Description)
+        {
+            case AchDescriptionData ach:
+                identity = """
+                    EXISTS (SELECT 1 FROM AchTransactionsExpanded a
+                      JOIN AchOriginators o ON o.Id = a.OriginatorId
+                      JOIN AchEntryDescriptions ed ON ed.Id = a.EntryDescriptionId
+                      WHERE a.TransactionId = t.Id AND o.CompanyId = $companyId
+                        AND ed.Description = $entryDescription
+                        AND (($trace IS NOT NULL AND a.TraceNumber = $trace)
+                          OR ($reference IS NOT NULL AND a.BankReference = $reference)
+                          OR ($balance IS NOT NULL AND d.BalanceCents = $balance
+                              AND (a.TraceNumber IS NULL OR $trace IS NULL OR a.TraceNumber = $trace)
+                              AND (a.BankReference IS NULL OR $reference IS NULL OR a.BankReference = $reference))
+                          OR ($individual IS NOT NULL AND a.IndividualId = $individual
+                              AND a.SecCode = $sec
+                              AND ((d.BalanceCents IS NULL AND a.TraceNumber IS NULL AND $trace IS NOT NULL)
+                                OR ($balance IS NULL AND $trace IS NULL AND a.TraceNumber IS NOT NULL)))))
+                    """;
+                command.Parameters.AddWithValue("$companyId", ach.CompanyId);
+                AddNullableText(command, "$individual", ach.IndividualId);
+                command.Parameters.AddWithValue("$sec", ach.SecCode);
+                command.Parameters.AddWithValue("$entryDescription", ach.EntryDescription);
+                AddNullableText(command, "$trace", ach.TraceNumber);
+                AddNullableText(command, "$reference", ach.BankReference);
+                break;
+            case AccountTransferData transfer:
+                identity = """
+                    EXISTS (SELECT 1 FROM AccountTransfersExpanded x
+                      WHERE x.TransactionId = t.Id AND x.ChaseTransactionNumber = $number)
+                    """;
+                command.Parameters.AddWithValue("$number", transfer.ChaseTransactionNumber);
+                break;
+            case RealTimePaymentDescriptionData payment:
+                identity = """
+                    EXISTS (SELECT 1 FROM RealTimePayments r
+                      WHERE r.TransactionId = t.Id AND r.BankReference = $reference)
+                    """;
+                command.Parameters.AddWithValue("$reference", payment.BankReference);
+                break;
+            case NoDescriptionData when parsed.TypeCode == "CHECK_PAID":
+            case UnparsedDescriptionData when parsed.TypeCode == "CHECK_PAID":
+                identity = """
+                    (($check IS NOT NULL AND
+                        (d.CheckOrSlipNumber = $check OR EXISTS (
+                            SELECT 1 FROM UnparsedDepositDescriptions u
+                            WHERE u.TransactionId = t.Id
+                              AND substr(u.Description, 1, 5) = 'CHECK'
+                              AND (ltrim(substr(u.Description, 6)) = $check
+                                OR ltrim(substr(u.Description, 6)) LIKE $check || ' %'))))
+                      OR ($balance IS NOT NULL AND d.BalanceCents = $balance
+                          AND NOT EXISTS (SELECT 1 FROM UnparsedDepositDescriptions u
+                                          WHERE u.TransactionId = t.Id)))
+                    """;
+                break;
+            default:
+                // No stable reference: keep the strict identity rather than merge
+                // legitimate same-day, same-amount payments speculatively.
+                return [];
+        }
+
+        command.CommandText = """
+            SELECT t.Id
+            FROM Transactions t
+            JOIN DepositTransactions d ON d.TransactionId = t.Id
+            WHERE t.AccountId = (SELECT Id FROM Accounts WHERE Last4 = $account)
+              AND t.PostingDateId = (SELECT Id FROM DateValues WHERE UnixSeconds = $postingDate)
+              AND t.AmountCents = $amount
+              AND t.TypeId = (SELECT Id FROM TransactionTypes WHERE Code = $type)
+              AND d.DetailsId = (SELECT Id FROM DepositDetails WHERE Code = $details)
+              AND (d.CheckOrSlipNumber IS NULL OR $check IS NULL OR d.CheckOrSlipNumber = $check)
+              AND
+            """ + " " + identity + " ORDER BY t.Id;";
+        AddDepositParameters(command, parsed);
+        return ReadIds(command);
+    }
+
+    private static void EnrichDepositMetadata(SqliteConnection connection,
+        SqliteTransaction transaction, ParsedTransaction parsed, long id)
+    {
+        if (parsed.Deposit is null) return;
+        using var command = connection.CreateCommand();
+        command.Transaction = transaction;
+        command.CommandText = """
+            UPDATE DepositTransactions
+            SET BalanceCents = COALESCE(BalanceCents, $balance),
+                CheckOrSlipNumber = COALESCE(CheckOrSlipNumber, $check)
+            WHERE TransactionId = $id;
+            """;
+        command.Parameters.AddWithValue("$id", id);
+        AddNullableInt64(command, "$balance", parsed.Deposit.BalanceCents);
+        AddNullableText(command, "$check", parsed.Deposit.CheckOrSlipNumber);
+        command.ExecuteNonQuery();
+
+        // Upgrade only a short/pending ACH description to its posted form.
+        // Never replace an existing complete ACH record with an older short one.
+        if (parsed.Description is AchDescriptionData ach && ach.TraceNumber is not null)
+        {
+            using var upgrade = connection.CreateCommand();
+            upgrade.Transaction = transaction;
+            upgrade.CommandText = """
+                DELETE FROM AchTransactions
+                WHERE TransactionId = $id AND TraceOdfiId IS NULL AND TraceNumberOverride IS NULL;
+                """;
+            upgrade.Parameters.AddWithValue("$id", id);
+            if (upgrade.ExecuteNonQuery() == 1)
+                InsertAch(connection, transaction, id, ach, parsed.PostingDateUnixSeconds);
+        }
     }
 
     private static List<long> FindExistingTransactionIds(

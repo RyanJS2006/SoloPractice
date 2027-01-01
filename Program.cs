@@ -52,6 +52,13 @@ internal static class Program
     {
         try
         {
+            if (args[0].Equals("--import-chase", StringComparison.OrdinalIgnoreCase) && args.Length == 2)
+            {
+                DatabaseBackupService.CreateVerifiedBackup();
+                ChaseImportResult result = ChaseCsvImporter.Import(args[1]);
+                Console.WriteLine($"New transactions: {result.NewTransactions}; reused: {result.ReusedTransactions}; already imported: {result.FileAlreadyImported}");
+                return;
+            }
             if (args[0].Equals("--accounting-update", StringComparison.OrdinalIgnoreCase))
             {
                 int year = args.Length >= 2
@@ -80,6 +87,7 @@ internal static class Program
                     $"Source transactions linked: {generated.SourceTransactionsLinked}\n" +
                     $"Rows imported: {(imported?.RowsInserted ?? 0)}\n" +
                     $"Rows updated: {(imported?.RowsUpdated ?? 0)}\n" +
+                    $"Rows removed: {(imported?.RowsSuppressed ?? 0)}\n" +
                     $"Categories added: {(imported?.CategoriesAdded ?? 0)}\n" +
                     $"Rows to review: {workbook.ReviewRows}");
                 return;
@@ -96,6 +104,7 @@ internal static class Program
                 Console.WriteLine(
                     $"Rows inserted: {sync.RowsInserted}\n" +
                     $"Rows updated: {sync.RowsUpdated}\n" +
+                    $"Rows removed: {sync.RowsSuppressed}\n" +
                     $"Categories added: {sync.CategoriesAdded}\n" +
                     $"Unresolved rows: {sync.UnresolvedRows}");
                 return;
@@ -103,6 +112,7 @@ internal static class Program
 
             Console.Error.WriteLine(
                 "Usage:\n" +
+                "  SoloPractice --import-chase <csv-path>\n" +
                 "  SoloPractice --accounting-update [year] [workbook-path]\n" +
                 "  SoloPractice --accounting-sync <year> <workbook-path>");
             Environment.ExitCode = 2;
@@ -1074,6 +1084,7 @@ internal static class Program
                 return;
 
             DrawAccountingSyncingPage(year);
+            DatabaseBackupService.CreateVerifiedBackup();
 
             AccountingWorkbookSyncResult sync =
                 AccountingWorkbookService.ImportWorkbookEdits(
@@ -1183,7 +1194,7 @@ internal static class Program
         {
             Console.WriteLine(
                 $"Saved edits imported: {preSync.RowsUpdated:N0} updated, " +
-                $"{preSync.RowsInserted:N0} inserted");
+                $"{preSync.RowsInserted:N0} inserted, {preSync.RowsSuppressed:N0} removed");
         }
 
         Console.WriteLine();
@@ -1201,6 +1212,8 @@ internal static class Program
         Console.WriteLine();
         Console.WriteLine(
             "Edit the workbook in Excel, save it, then close it before syncing.");
+        Console.WriteLine("To remove a transaction, clear Description, Chk #, Amount, Category and Explanation.");
+        Console.WriteLine("To correct the opening balance, edit the first Balance cell.");
         Console.WriteLine();
         Console.Write("Press ");
         WriteKeyBadge("[Enter]");
@@ -1255,6 +1268,7 @@ internal static class Program
             $"Rows inserted:    {sync.RowsInserted:N0}");
         Console.WriteLine(
             $"Rows updated:     {sync.RowsUpdated:N0}");
+        Console.WriteLine($"Rows removed:     {sync.RowsSuppressed:N0}");
         Console.WriteLine(
             $"Categories added: {sync.CategoriesAdded:N0}");
         Console.WriteLine(

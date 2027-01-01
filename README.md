@@ -29,6 +29,21 @@ It imports transaction history downloaded from Chase into a local SQLite databas
 - Organize receipt scans
 - Organize insurance statements and tax documents
 
+## Updating and syncing accounting workbooks
+
+- Save and close the workbook in Excel before returning to SoloPractice.
+- Use **Update Accounting Spreadsheet** to import saved edits before generating the refreshed workbook.
+- To remove an erroneous activity row, clear its Description, Chk #, Amount, Category and Explanation cells together. Leave the date, Balance formula and hidden IDs in place. Sync saves this removal in the ledger without deleting the original bank transaction.
+- To correct a year's opening balance, edit the first Balance cell (the Balance forward row). Sync saves that value for future generations.
+- SoloPractice makes a verified database backup before syncing and retains the immediately previous workbook alongside the regenerated file.
+
+Accounting regression tests (requires .NET 10 and Python 3):
+
+```sh
+dotnet build SoloPractice.csproj
+python3 tests/accounting_regression.py
+```
+
 ## Usage
 
 1. Download and extract the latest release.
